@@ -203,7 +203,9 @@ class STTransformerBlock(nn.Module):
         super().__init__()
         self.spatial_attn = SpatialAttention(embed_dim, num_heads, conditioning_dim)
         self.temporal_attn = TemporalAttention(embed_dim, num_heads, causal, conditioning_dim)
+        print("use_moe_ffn:", use_moe_ffn)
         if use_moe_ffn:
+            print("using MoE FFN with", moe_num_experts, "experts and top_k =", moe_top_k)
             self.ffn = MoESwiGLUFFN(
                 embed_dim, hidden_dim, conditioning_dim,
                 num_experts=moe_num_experts,

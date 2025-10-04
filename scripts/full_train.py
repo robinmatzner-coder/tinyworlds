@@ -16,7 +16,7 @@ def main():
         training_cfg_path = DEFAULT_TRAINING_CONFIG
 
     train_config: TrainingConfig = load_config(TrainingConfig, default_config_path=training_cfg_path)
-
+    print(f"Using training config: {train_config}")
     # torchrun if distributed, else python
     if train_config.distributed:
         launcher = [

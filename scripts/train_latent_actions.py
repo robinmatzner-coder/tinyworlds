@@ -60,6 +60,11 @@ def main():
         hidden_dim=args.hidden_dim,
         num_blocks=args.num_blocks,
         n_actions=args.n_actions,
+        use_moe_ffn=getattr(args, 'use_moe_ffn', False),
+        moe_num_experts=getattr(args, 'moe_num_experts', 4),
+        moe_top_k=getattr(args, 'moe_top_k', 1),
+        moe_aux_loss_weight=getattr(args, 'moe_aux_loss_weight', 0.01),
+        moe_normalize_topk=getattr(args, 'moe_normalize_topk', True),
     ).to(device)
     if args.checkpoint:
         model, _ = load_latent_actions_from_checkpoint(args.checkpoint, device, model)

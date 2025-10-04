@@ -61,6 +61,11 @@ def main():
         num_blocks=args.num_blocks,
         latent_dim=args.latent_dim,
         num_bins=args.num_bins,
+        use_moe_ffn=getattr(args, 'use_moe_ffn', False),
+        moe_num_experts=getattr(args, 'moe_num_experts', 4),
+        moe_top_k=getattr(args, 'moe_top_k', 1),
+        moe_aux_loss_weight=getattr(args, 'moe_aux_loss_weight', 0.01),
+        moe_normalize_topk=getattr(args, 'moe_normalize_topk', True),
     ).to(device)
     if args.checkpoint:
         model, _ = load_videotokenizer_from_checkpoint(args.checkpoint, device, model)
