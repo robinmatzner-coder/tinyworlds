@@ -11,10 +11,18 @@ NUM_LATENT_ACTIONS_BINS = 2
 
 class LatentActionsEncoder(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=8, embed_dim=128, num_heads=8, 
-                 hidden_dim=256, num_blocks=4, action_dim=3):
+                 hidden_dim=256, num_blocks=4, action_dim=3,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         self.patch_embed = PatchEmbedding(frame_size, patch_size, embed_dim)
-        self.transformer = STTransformer(embed_dim, num_heads, hidden_dim, num_blocks, causal=True)
+        self.transformer = STTransformer(
+            embed_dim, num_heads, hidden_dim, num_blocks, causal=True,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
+        self.use_moe_ffn = use_moe_ffn
+        self.moe_aux_loss_weight = moe_aux_loss_weight
         
         # embeddings to discrete latent bottleneck actions
         self.action_head = nn.Sequential(
@@ -49,10 +57,18 @@ class LatentActionsEncoder(nn.Module):
 
 class LatentActionsDecoder(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=8, embed_dim=128, num_heads=8,
-                 hidden_dim=256, num_blocks=4, conditioning_dim=3):
+                 hidden_dim=256, num_blocks=4, conditioning_dim=3,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         self.patch_embed = PatchEmbedding(frame_size, patch_size, embed_dim)
-        self.transformer = STTransformer(embed_dim, num_heads, hidden_dim, num_blocks, causal=True, conditioning_dim=conditioning_dim)
+        self.transformer = STTransformer(
+            embed_dim, num_heads, hidden_dim, num_blocks, causal=True, conditioning_dim=conditioning_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
+        self.use_moe_ffn = use_moe_ffn
+        self.moe_aux_loss_weight = moe_aux_loss_weight
 
         # embeddings to mixed frame output patches
         self.frame_head = nn.Sequential(
@@ -97,15 +113,27 @@ class LatentActionsDecoder(nn.Module):
 
 class LatentActionModel(nn.Module):
     def __init__(self, frame_size=(128, 128), n_actions=8, patch_size=8, embed_dim=128, 
-                 num_heads=8, hidden_dim=256, num_blocks=4):
+                 num_heads=8, hidden_dim=256, num_blocks=4,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         assert math.log(n_actions, NUM_LATENT_ACTIONS_BINS).is_integer(), f"n_actions must be a power of {NUM_LATENT_ACTIONS_BINS}"
         self.action_dim=int(math.log(n_actions, NUM_LATENT_ACTIONS_BINS))
-        self.encoder = LatentActionsEncoder(frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, action_dim=self.action_dim)
+        self.encoder = LatentActionsEncoder(
+            frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, action_dim=self.action_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
         self.quantizer = FiniteScalarQuantizer(latent_dim=self.action_dim, num_bins=NUM_LATENT_ACTIONS_BINS)
-        self.decoder = LatentActionsDecoder(frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, conditioning_dim=self.action_dim)
+        self.decoder = LatentActionsDecoder(
+            frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, conditioning_dim=self.action_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
         self.var_target = 0.01
         self.var_lambda = 100.0
+        self.use_moe_ffn = use_moe_ffn
+        self.moe_aux_loss_weight = moe_aux_loss_weight
 
     def forward(self, frames):
         # frames: [B, T, C, H, W]
@@ -124,7 +152,12 @@ class LatentActionModel(nn.Module):
         # variance loss across batch dim for pre-quant encoder outputs (helps prevent action collapse)
         z_var = action_latents.var(dim=0, unbiased=False).mean()
         var_penalty = F.relu(self.var_target - z_var)
-        total_loss = recon_loss + self.var_lambda * var_penalty
+        aux = 0.0
+        if self.use_moe_ffn:
+            enc_aux = getattr(self.encoder.transformer, 'last_moe_aux_loss', 0.0)
+            dec_aux = getattr(self.decoder.transformer, 'last_moe_aux_loss', 0.0)
+            aux = (enc_aux + dec_aux) * self.moe_aux_loss_weight
+        total_loss = recon_loss + self.var_lambda * var_penalty + aux
 
         return total_loss, pred_frames
 

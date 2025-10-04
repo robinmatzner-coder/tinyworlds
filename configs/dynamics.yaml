@@ -12,6 +12,13 @@ num_heads: 8
 hidden_dim: 128
 num_blocks: 8
 
+# MoE feedforward (optional)
+# use_moe_ffn: false
+# moe_num_experts: 4
+# moe_top_k: 1
+# moe_aux_loss_weight: 0.01
+# moe_normalize_topk: true
+
 # Paths
 video_tokenizer_path:
 latent_actions_path:

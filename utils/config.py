@@ -23,6 +23,12 @@ class VideoTokenizerConfig:
 	num_blocks: int
 	latent_dim: int
 	num_bins: int
+	# MoE (Mixture-of-Experts) feedforward options
+	use_moe_ffn: bool = False
+	moe_num_experts: int = 4
+	moe_top_k: int = 1
+	moe_aux_loss_weight: float = 0.01
+	moe_normalize_topk: bool = True
 	# Perf
 	amp: bool
 	tf32: bool
@@ -53,6 +59,12 @@ class LatentActionsConfig:
 	num_heads: int
 	hidden_dim: int
 	num_blocks: int
+	# MoE (Mixture-of-Experts) feedforward options
+	use_moe_ffn: bool = False
+	moe_num_experts: int = 4
+	moe_top_k: int = 1
+	moe_aux_loss_weight: float = 0.01
+	moe_normalize_topk: bool = True
 	# Perf
 	amp: bool
 	tf32: bool
@@ -86,6 +98,12 @@ class DynamicsConfig:
 	num_bins: int
 	n_actions: int
 	use_actions: bool
+	# MoE (Mixture-of-Experts) feedforward options
+	use_moe_ffn: bool = False
+	moe_num_experts: int = 4
+	moe_top_k: int = 1
+	moe_aux_loss_weight: float = 0.01
+	moe_normalize_topk: bool = True
 	# Paths
 	video_tokenizer_path: Optional[str]
 	latent_actions_path: Optional[str]
@@ -124,6 +142,12 @@ class TrainingConfig:
 	latent_dim: int
 	num_bins: int
 	n_actions: int
+	# Shared MoE options (can be overridden per-stage configs)
+	use_moe_ffn: bool = False
+	moe_num_experts: int = 4
+	moe_top_k: int = 1
+	moe_aux_loss_weight: float = 0.01
+	moe_normalize_topk: bool = True
 	# Performance
 	amp: bool
 	tf32: bool

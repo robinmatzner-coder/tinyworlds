@@ -9,10 +9,19 @@ from models.positional_encoding import build_spatial_only_pe
 
 class VideoTokenizerEncoder(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=8, embed_dim=128, num_heads=8, 
-                 hidden_dim=256, num_blocks=4, latent_dim=5):
+                 hidden_dim=256, num_blocks=4, latent_dim=5,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         self.patch_embed = PatchEmbedding(frame_size, patch_size, embed_dim)
-        self.transformer = STTransformer(embed_dim, num_heads, hidden_dim, num_blocks, causal=True)
+        self.transformer = STTransformer(
+            embed_dim, num_heads, hidden_dim, num_blocks, causal=True,
+            use_moe_ffn=use_moe_ffn,
+            moe_num_experts=moe_num_experts,
+            moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight,
+            moe_normalize_topk=moe_normalize_topk,
+        )
         self.latent_head = nn.Sequential(
             nn.LayerNorm(embed_dim),
             nn.Linear(embed_dim, latent_dim)
@@ -45,7 +54,9 @@ class PixelShuffleFrameHead(nn.Module):
 
 class VideoTokenizerDecoder(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=8, embed_dim=128, num_heads=8,
-                 hidden_dim=256, num_blocks=4, latent_dim=5):
+                 hidden_dim=256, num_blocks=4, latent_dim=5,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         H, W = frame_size
         self.patch_size = patch_size
@@ -53,7 +64,14 @@ class VideoTokenizerDecoder(nn.Module):
         self.num_patches = self.Hp * self.Wp
         
         self.latent_embed = nn.Linear(latent_dim, embed_dim)
-        self.transformer = STTransformer(embed_dim, num_heads, hidden_dim, num_blocks, causal=True)
+        self.transformer = STTransformer(
+            embed_dim, num_heads, hidden_dim, num_blocks, causal=True,
+            use_moe_ffn=use_moe_ffn,
+            moe_num_experts=moe_num_experts,
+            moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight,
+            moe_normalize_topk=moe_normalize_topk,
+        )
         self.frame_head = PixelShuffleFrameHead(embed_dim, patch_size=patch_size, channels=3, H=H, W=W)
 
         # first 2/3 spatial PE (temporal is last 1/3)
@@ -77,12 +95,25 @@ class VideoTokenizerDecoder(nn.Module):
 
 class VideoTokenizer(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=8, embed_dim=128, num_heads=8,
-                 hidden_dim=256, num_blocks=4, latent_dim=3, num_bins=4):
+                 hidden_dim=256, num_blocks=4, latent_dim=3, num_bins=4,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
-        self.encoder = VideoTokenizerEncoder(frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, latent_dim)
-        self.decoder = VideoTokenizerDecoder(frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, latent_dim)
+        self.encoder = VideoTokenizerEncoder(
+            frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, latent_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
+        self.decoder = VideoTokenizerDecoder(
+            frame_size, patch_size, embed_dim, num_heads, hidden_dim, num_blocks, latent_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
         self.quantizer = FiniteScalarQuantizer(latent_dim, num_bins)
         self.codebook_size = num_bins**latent_dim
+        # expose aux loss after forward if MoE enabled
+        self.use_moe_ffn = use_moe_ffn
+        self.moe_aux_loss_weight = moe_aux_loss_weight
 
     def forward(self, frames):
         # encode frames to latent representations, quantize, and decode back to frames
@@ -90,7 +121,14 @@ class VideoTokenizer(nn.Module):
         quantized_z = self.quantizer(embeddings)
         x_hat = self.decoder(quantized_z)  # [B, T, C, H, W]
         recon_loss = F.smooth_l1_loss(x_hat, frames)
-        return recon_loss, x_hat
+        aux = 0.0
+        if self.use_moe_ffn:
+            # both encoder and decoder transformers may have aux loss; sum them
+            enc_aux = getattr(self.encoder.transformer, 'last_moe_aux_loss', 0.0)
+            dec_aux = getattr(self.decoder.transformer, 'last_moe_aux_loss', 0.0)
+            aux = (enc_aux + dec_aux) * self.moe_aux_loss_weight
+        total_loss = recon_loss + aux
+        return total_loss, x_hat
 
     def tokenize(self, frames):
         # encode frames to latent representations, quantize, and return indices

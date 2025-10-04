@@ -7,13 +7,19 @@ from einops import repeat
 
 class DynamicsModel(nn.Module):
     def __init__(self, frame_size=(128, 128), patch_size=4, embed_dim=128, num_heads=8,
-                 hidden_dim=128, num_blocks=4, num_bins=4, n_actions=8, conditioning_dim=3, latent_dim=5):
+                 hidden_dim=128, num_blocks=4, num_bins=4, n_actions=8, conditioning_dim=3, latent_dim=5,
+                 use_moe_ffn: bool = False, moe_num_experts: int = 4, moe_top_k: int = 1,
+                 moe_aux_loss_weight: float = 0.01, moe_normalize_topk: bool = True):
         super().__init__()
         H, W = frame_size
         codebook_size = num_bins**latent_dim
 
         self.latent_embed = nn.Linear(latent_dim, embed_dim)
-        self.transformer = STTransformer(embed_dim, num_heads, hidden_dim, num_blocks, causal=True, conditioning_dim=conditioning_dim)
+        self.transformer = STTransformer(
+            embed_dim, num_heads, hidden_dim, num_blocks, causal=True, conditioning_dim=conditioning_dim,
+            use_moe_ffn=use_moe_ffn, moe_num_experts=moe_num_experts, moe_top_k=moe_top_k,
+            moe_aux_loss_weight=moe_aux_loss_weight, moe_normalize_topk=moe_normalize_topk,
+        )
         self.output_mlp = nn.Linear(embed_dim, codebook_size)
 
         # shared spatial-only PE (zeros in temporal tail)
@@ -23,6 +29,8 @@ class DynamicsModel(nn.Module):
         # learnable mask token latent
         # TODO; try leanable mask embedding in embed space instead of latent space
         self.mask_token = nn.Parameter(torch.randn(1, 1, 1, latent_dim) * 0.02)  # [1, 1, 1, L]
+        self.use_moe_ffn = use_moe_ffn
+        self.moe_aux_loss_weight = moe_aux_loss_weight
 
     def forward(self, discrete_latents, training=True, conditioning=None, targets=None):
         # discrete_latents: [B, T, P, L]
@@ -72,6 +80,10 @@ class DynamicsModel(nn.Module):
             denom = mask_flat.sum().clamp_min(1.0)
             loss = (loss_per * mask_flat).sum() / denom
 
+        # add MoE auxiliary loss if enabled (leave aggregation to caller if multiple calls)
+        if loss is not None and self.use_moe_ffn:
+            aux = getattr(self.transformer, 'last_moe_aux_loss', 0.0)
+            loss = loss + aux * self.moe_aux_loss_weight
         return predicted_logits, mask_positions, loss  # logits, mask, optional loss
 
     def exp_schedule_torch(self, t, T, P_total, k, device):

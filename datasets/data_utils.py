@@ -10,6 +10,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from torchvision.utils import make_grid
 from datasets.datasets import PongDataset, SonicDataset, PolePositionDataset, PicoDoomDataset, ZeldaDataset
+from utils.utils import prepare_pipeline_run_root
+
 
 DEFAULT_NUM_WORKERS = 2
 DEFAULT_PREFETCH_FACTOR = 2
@@ -145,7 +147,9 @@ def load_data_and_data_loaders(dataset, batch_size, num_frames=1, distributed=Fa
     if dataset == 'PONG':
         training_data, validation_data = load_pong(num_frames=num_frames, fps=fps, preload_ratio=preload_ratio)
     elif dataset == 'SONIC':
+        print("called with inputs: dataset: {} batch_size: {} num_frames: {} distributed: {} rank: {} world_size: {} fps: {} preload_ratio: {}".format(dataset, batch_size, num_frames, distributed, rank, world_size, fps, preload_ratio))
         training_data, validation_data = load_sonic(num_frames=num_frames, fps=fps, preload_ratio=preload_ratio)
+        print("Sonic dataset loaded with", len(training_data), "training samples and", len(validation_data), "validation samples.")
     elif dataset == 'POLE_POSITION':
         training_data, validation_data = load_pole_position(num_frames=num_frames, fps=fps, preload_ratio=preload_ratio)
     elif dataset == 'PICODOOM':
@@ -154,7 +158,7 @@ def load_data_and_data_loaders(dataset, batch_size, num_frames=1, distributed=Fa
         training_data, validation_data = load_zelda(num_frames=num_frames, fps=fps, preload_ratio=preload_ratio)
     else:
         raise ValueError('Invalid dataset')
-
+    
     training_loader, validation_loader = data_loaders(
         training_data, validation_data, batch_size,
         distributed=distributed, rank=rank, world_size=world_size
