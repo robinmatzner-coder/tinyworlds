@@ -1,5 +1,11 @@
-import sys
 import os
+import sys
+
+# Ensure project root is on PYTHONPATH when launched from scripts/.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 from utils.utils import run_command, find_latest_checkpoint, prepare_pipeline_run_root
 from utils.config import TrainingConfig, load_config
 

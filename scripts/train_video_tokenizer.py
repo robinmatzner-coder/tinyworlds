@@ -1,8 +1,14 @@
+import os
+import sys
+
+# Ensure project root is on PYTHONPATH when launched via torchrun.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 import numpy as np
 import torch
 import torch.optim as optim
-import sys
-import os
 from models.video_tokenizer import VideoTokenizer
 from datasets.data_utils import visualize_reconstruction, load_data_and_data_loaders
 from utils.scheduler_utils import create_cosine_scheduler
@@ -115,12 +121,17 @@ def main():
     unwrap_model(model).train()
 
     train_iter = iter(training_loader)
+    epoch = 0
     for i in tqdm(range(args.n_updates), disable=not is_main):
         try:
             (x, _) = next(train_iter)
         except StopIteration:
             train_iter = iter(training_loader)  # reset iterator when epoch ends
             (x, _) = next(train_iter)
+            epoch += 1
+            sampler = getattr(training_loader, 'sampler', None)
+            if ddp['is_distributed'] and hasattr(sampler, 'set_epoch'):
+                sampler.set_epoch(epoch)
 
         x = x.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
@@ -148,6 +159,12 @@ def main():
                 'loss': loss.item(),
                 'learning_rate': scheduler.get_last_lr()[0],
             }
+            if getattr(args, 'use_moe_ffn', False):
+                try:
+                    metrics['recon_loss'] = float(unwrap_model(model).last_recon_loss.item())
+                    metrics['moe/aux_loss'] = float(unwrap_model(model).last_moe_aux_loss.item())
+                except Exception:
+                    pass
             log_training_metrics(i, metrics, prefix='train')
             log_system_metrics(i)
             log_learning_rate(optimizer, i)
@@ -160,6 +177,45 @@ def main():
                     unique_codes = torch.unique(indices).numel()
                     wandb.log({'train/codebook_usage': unique_codes / unwrap_model(model).codebook_size}, step=i)
 
+                    # MoE router diagnostics (average over blocks)
+                    if getattr(args, 'use_moe_ffn', False):
+                        try:
+                            enc_blocks = unwrap_model(model).encoder.transformer.blocks
+                            dec_blocks = unwrap_model(model).decoder.transformer.blocks
+                            blocks = list(enc_blocks) + list(dec_blocks)
+                            loads = []
+                            imps = []
+                            ents = []
+                            for b in blocks:
+                                ffn = getattr(b, 'ffn', None)
+                                if ffn is None:
+                                    continue
+                                if getattr(ffn, 'last_load', None) is not None:
+                                    loads.append(ffn.last_load.float().detach())
+                                if getattr(ffn, 'last_importance', None) is not None:
+                                    imps.append(ffn.last_importance.float().detach())
+                                if getattr(ffn, 'last_gate_entropy', None) is not None:
+                                    ents.append(ffn.last_gate_entropy.float().detach())
+
+                            if loads:
+                                load_mean = torch.stack(loads).mean(dim=0)
+                                wandb.log({
+                                    'moe/load_mean': float(load_mean.mean().item()),
+                                    'moe/load_std': float(load_mean.std(unbiased=False).item()),
+                                    'moe/load_max': float(load_mean.max().item()),
+                                }, step=i)
+                            if imps:
+                                imp_mean = torch.stack(imps).mean(dim=0)
+                                wandb.log({
+                                    'moe/importance_mean': float(imp_mean.mean().item()),
+                                    'moe/importance_std': float(imp_mean.std(unbiased=False).item()),
+                                    'moe/importance_max': float(imp_mean.max().item()),
+                                }, step=i)
+                            if ents:
+                                wandb.log({'moe/router_entropy': float(torch.stack(ents).mean().item())}, step=i)
+                        except Exception:
+                            pass
+
             hyperparameters = args.__dict__
             save_training_state(unwrap_model(model), optimizer, scheduler, hyperparameters, checkpoints_dir, prefix='video_tokenizer', step=i)
             x_hat_vis = x_hat.detach().cpu()
@@ -167,7 +223,19 @@ def main():
             save_path = os.path.join(visualizations_dir, f'video_tokenizer_recon_step_{i}.png')
             visualize_reconstruction(x_vis[:16], x_hat_vis[:16], save_path)
             
-            print('\n Step', i, 'Loss:', torch.mean(torch.stack(results["loss_vals"][-args.log_interval:])).item())
+            mean_loss = torch.mean(torch.stack(results["loss_vals"][-args.log_interval:])).item()
+            if getattr(args, 'use_moe_ffn', False) and hasattr(unwrap_model(model), 'last_recon_loss'):
+                try:
+                    print(
+                        '\n Step', i,
+                        'Loss:', mean_loss,
+                        'Recon:', float(unwrap_model(model).last_recon_loss.item()),
+                        'MoE_aux:', float(unwrap_model(model).last_moe_aux_loss.item()),
+                    )
+                except Exception:
+                    print('\n Step', i, 'Loss:', mean_loss)
+            else:
+                print('\n Step', i, 'Loss:', mean_loss)
 
     # finish wandb
     if args.use_wandb and is_main:

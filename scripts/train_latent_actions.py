@@ -1,26 +1,40 @@
-import numpy as np
+import os
+import sys
+
+# Ensure project root is on PYTHONPATH when launched via torchrun.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 import torch
 import torch.optim as optim
-import sys
-import os
+import wandb
+from tqdm import tqdm
+from dataclasses import asdict
+
 from models.latent_actions import LatentActionModel
 from datasets.data_utils import load_data_and_data_loaders, visualize_reconstruction
 from utils.scheduler_utils import create_cosine_scheduler
-from tqdm import tqdm
-import json
-import wandb
-import torch.nn.functional as F
 from utils.utils import readable_timestamp, save_training_state, prepare_stage_dirs, prepare_pipeline_run_root
-from utils.config import LatentActionsConfig, load_stagew_config_merged
-from utils.utils import save_training_state, load_latent_actions_from_checkpoint
+from utils.config import LatentActionsConfig, load_stage_config_merged
+from utils.utils import load_latent_actions_from_checkpoint
 from utils.wandb_utils import init_wandb, log_system_metrics, finish_wandb, log_action_distribution, log_learning_rate
-from dataclasses import asdictw
-from utils.distributed import init_distributed_from_env, wrap_ddp_if_needed, unwrap_model, get_dataloader_distributed_kwargs, print_param_count_if_main, cleanup_distributed
+from utils.distributed import (
+    init_distributed_from_env,
+    wrap_ddp_if_needed,
+    unwrap_model,
+    get_dataloader_distributed_kwargs,
+    print_param_count_if_main,
+    cleanup_distributed,
+)
 
 
 def main():
     # latent actions config merged with training_config.yaml (training takes priority), plus CLI overrides
-    args: LatentActionsConfig = load_stage_config_merged(LatentActionsConfig, default_config_path=os.path.join(os.getcwd(), 'configs', 'latent_actions.yaml'))
+    args: LatentActionsConfig = load_stage_config_merged(
+        LatentActionsConfig,
+        default_config_path=os.path.join(os.getcwd(), 'configs', 'latent_actions.yaml'),
+    )
 
     # DDP setup
     ddp = init_distributed_from_env()
@@ -114,12 +128,17 @@ def main():
     unwrap_model(model).train()
 
     train_iter = iter(training_loader)
+    epoch = 0
     for i in tqdm(range(args.n_updates), disable=not is_main):
         try:
             (x, _) = next(train_iter)
         except StopIteration:
             train_iter = iter(training_loader)
             (x, _) = next(train_iter)
+            epoch += 1
+            sampler = getattr(training_loader, 'sampler', None)
+            if ddp['is_distributed'] and hasattr(sampler, 'set_epoch'):
+                sampler.set_epoch(epoch)
 
         x = x.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)

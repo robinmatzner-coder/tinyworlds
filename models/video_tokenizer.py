@@ -128,6 +128,10 @@ class VideoTokenizer(nn.Module):
             dec_aux = getattr(self.decoder.transformer, 'last_moe_aux_loss', 0.0)
             aux = (enc_aux + dec_aux) * self.moe_aux_loss_weight
         total_loss = recon_loss + aux
+        # expose components for debugging/logging
+        self.last_recon_loss = recon_loss.detach()
+        self.last_moe_aux_loss = (aux.detach() if torch.is_tensor(aux) else torch.tensor(float(aux)))
+        self.last_total_loss = total_loss.detach()
         return total_loss, x_hat
 
     def tokenize(self, frames):

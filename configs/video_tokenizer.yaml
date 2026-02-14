@@ -1,14 +1,14 @@
 # Training
-batch_size: 350
+batch_size: 64
 n_updates: 40000
-learning_rate: 0.001
+learning_rate: 0.0001
 log_interval: 2500
 
 # these can vary but for convenience, here
-embed_dim: 32
+embed_dim: 512
 num_heads: 8
-hidden_dim: 128
-num_blocks: 4
+hidden_dim: 2048
+num_blocks: 12
 
 # MoE feedforward (optional)
 # use_moe_ffn: true

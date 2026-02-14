@@ -1,9 +1,15 @@
+import os
+import sys
+
+# Ensure project root is on PYTHONPATH when launched via torchrun.
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
 import numpy as np
 import torch
 import torch.optim as optim
 import argparse
-import sys
-import os
 import time
 import json
 from tqdm import tqdm
@@ -147,6 +153,7 @@ def main():
         **data_overrides,
     )
     train_iter = iter(training_loader)
+    epoch = 0
 
     for i in tqdm(range(0, args.n_updates), disable=not is_main):
         try:
@@ -154,6 +161,10 @@ def main():
         except StopIteration:
             train_iter = iter(training_loader)  # reset iterator when epoch ends
             x, _ = next(train_iter)
+            epoch += 1
+            sampler = getattr(training_loader, 'sampler', None)
+            if ddp['is_distributed'] and hasattr(sampler, 'set_epoch'):
+                sampler.set_epoch(epoch)
 
         x = x.to(device, non_blocking=True)  # [batch_size, seq_len, channels, height, width]
         optimizer.zero_grad(set_to_none=True)

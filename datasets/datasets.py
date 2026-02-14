@@ -38,14 +38,34 @@ class VideoHDF5Dataset(Dataset):
         if save_path and os.path.exists(save_path):
             with h5py.File(save_path, 'r') as h5_file:
                 frames_dset = h5_file['frames']
-                total = len(frames_dset)
-                n_frames = int(total if preload_ratio is None else max(0, min(total, int(total * preload_ratio))))
+                total = int(len(frames_dset))
+
+                # Determine slice [start_index, end_index) to load.
+                start_index = max(0, min(total, int(load_start_index)))
+                available = max(0, total - start_index)
+
+                if preload_ratio is None:
+                    n_to_load = available
+                else:
+                    # Treat preload_ratio as a fraction of frames available AFTER start_index.
+                    # This avoids loading 0 frames when start_index > total*preload_ratio.
+                    ratio = float(preload_ratio)
+                    if available > 0 and ratio > 0:
+                        n_to_load = max(1, int(available * ratio))
+                    else:
+                        n_to_load = 0
+
+                end_index = max(0, min(total, start_index + n_to_load))
+                n_to_load = max(0, end_index - start_index)
 
                 self.data = []
-                for i in tqdm(range(load_start_index, n_frames, load_chunk_size), desc=f"Loading {n_frames} frames"):
-                    chunk = frames_dset[i:min(i + load_chunk_size, n_frames)][:]
+                for i in tqdm(
+                    range(start_index, end_index, load_chunk_size),
+                    desc=f"Loading {n_to_load} frames",
+                ):
+                    chunk = frames_dset[i:min(i + load_chunk_size, end_index)][:]
                     self.data.extend(chunk)
-                self.data = np.array(self.data)
+                self.data = np.asarray(self.data)
         else:
             frames = self._preprocess_video(
                 video_path=video_path,

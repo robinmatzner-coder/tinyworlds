@@ -4,7 +4,7 @@ wandb_project: tinyworlds
 
 # dataset
 dataset: PONG
-preload_ratio: 0.005
+preload_ratio: 1.0
 
 # shared model params
 patch_size: 4
@@ -15,9 +15,9 @@ num_bins: 4 # for video tokenizer
 n_actions: 4
 
 # Shared MoE defaults (can be overridden per-stage)
-use_moe_ffn: true
+use_moe_ffn: false
 moe_num_experts: 8
-moe_top_k: 1
+moe_top_k: 3
 moe_aux_loss_weight: 0.01
 moe_normalize_topk: true
 
@@ -28,7 +28,7 @@ compile: true
 
 # distributed launch (torchrun)
 distributed: false
-nproc_per_node: 1 # how many GPUs per node
+nproc_per_node: 3 # how many GPUs per node
 standalone: true # if we're using one node, this eliminates extraneous processes
 
 # stage configs

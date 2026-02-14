@@ -150,6 +150,9 @@ class MoESwiGLUFFN(nn.Module):
 
         self.norm = AdaptiveNormalizer(embed_dim, conditioning_dim)
         self.last_aux_loss = torch.tensor(0.0)
+        self.last_load = None
+        self.last_importance = None
+        self.last_gate_entropy = None
 
     def forward(self, x, conditioning=None):
         # x: [B, T, P, E]
@@ -193,6 +196,12 @@ class MoESwiGLUFFN(nn.Module):
         mean_prob = gate_probs.mean(dim=0)                              # [N]
         aux_loss = self.num_experts * torch.sum(usage * mean_prob)
         self.last_aux_loss = aux_loss
+        # Debug stats (detached to avoid autograd overhead)
+        self.last_load = usage.detach()
+        self.last_importance = mean_prob.detach()
+        # normalized entropy in [0,1] where 1 == uniform gate_probs
+        ent = -(gate_probs * (gate_probs.clamp_min(1e-9)).log()).sum(dim=-1).mean()
+        self.last_gate_entropy = (ent / math.log(self.num_experts)).detach()
 
         return self.norm(x + mixed, conditioning)
 
@@ -268,5 +277,8 @@ class STTransformer(nn.Module):
             if self.use_moe_ffn and hasattr(block.ffn, 'last_aux_loss'):
                 total_aux = total_aux + block.ffn.last_aux_loss
         # store aggregated aux loss (unweighted) for external use
+        # average over blocks to keep scale stable vs depth
+        if self.use_moe_ffn and len(self.blocks) > 0:
+            total_aux = total_aux / float(len(self.blocks))
         self.last_moe_aux_loss = total_aux
         return x
