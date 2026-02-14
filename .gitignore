@@ -4,3 +4,4 @@ data/
 batch_visualizations/*
 wandb/*
 setup.sh
+tiny_worlds/*

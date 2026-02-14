@@ -11,10 +11,10 @@ import json
 import wandb
 import torch.nn.functional as F
 from utils.utils import readable_timestamp, save_training_state, prepare_stage_dirs, prepare_pipeline_run_root
-from utils.config import LatentActionsConfig, load_stage_config_merged
+from utils.config import LatentActionsConfig, load_stagew_config_merged
 from utils.utils import save_training_state, load_latent_actions_from_checkpoint
 from utils.wandb_utils import init_wandb, log_system_metrics, finish_wandb, log_action_distribution, log_learning_rate
-from dataclasses import asdict
+from dataclasses import asdictw
 from utils.distributed import init_distributed_from_env, wrap_ddp_if_needed, unwrap_model, get_dataloader_distributed_kwargs, print_param_count_if_main, cleanup_distributed
 
 

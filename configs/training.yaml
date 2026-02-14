@@ -16,7 +16,7 @@ n_actions: 4
 
 # Shared MoE defaults (can be overridden per-stage)
 use_moe_ffn: true
-moe_num_experts: 4
+moe_num_experts: 8
 moe_top_k: 1
 moe_aux_loss_weight: 0.01
 moe_normalize_topk: true
