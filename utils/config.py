@@ -34,6 +34,10 @@ class VideoTokenizerConfig:
 	checkpoint: Optional[str]
 	fps: Optional[int] = None
 	preload_ratio: Optional[float] = None
+	# HDF5 loading
+	lazy_hdf5: bool = False
+	hdf5_cache_chunk_size: int = 0
+	hdf5_cache_max_chunks: int = 2
 	# MoE (Mixture-of-Experts) feedforward options (defaulted at end)
 	use_moe_ffn: bool = False
 	moe_num_experts: int = 4
@@ -70,6 +74,10 @@ class LatentActionsConfig:
 	checkpoint: Optional[str]
 	fps: Optional[int] = None
 	preload_ratio: Optional[float] = None
+	# HDF5 loading
+	lazy_hdf5: bool = False
+	hdf5_cache_chunk_size: int = 0
+	hdf5_cache_max_chunks: int = 2
 	# MoE (Mixture-of-Experts) feedforward options (defaulted at end)
 	use_moe_ffn: bool = False
 	moe_num_experts: int = 4
@@ -112,6 +120,10 @@ class DynamicsConfig:
 	checkpoint: Optional[str]
 	fps: Optional[int] = None
 	preload_ratio: Optional[float] = None
+	# HDF5 loading
+	lazy_hdf5: bool = False
+	hdf5_cache_chunk_size: int = 0
+	hdf5_cache_max_chunks: int = 2
 	# MoE (Mixture-of-Experts) feedforward options (defaulted at end)
 	use_moe_ffn: bool = False
 	moe_num_experts: int = 4
@@ -135,6 +147,8 @@ class TrainingConfig:
 	run_video_tokenizer: bool
 	run_latent_actions: bool
 	run_dynamics: bool
+	# Optional: resume stages from checkpoints (e.g. 'latest' or a path)
+	checkpoint: Optional[str] = None
 	# Shared model params
 	patch_size: int
 	context_length: int
@@ -161,6 +175,11 @@ class TrainingConfig:
 	n_updates: Optional[int] = None
 	fps: Optional[int] = None
 	preload_ratio: Optional[float] = None
+	# HDF5 loading (propagated into stage configs). Optional so stage configs can
+	# set defaults without being overridden by training.yaml.
+	lazy_hdf5: Optional[bool] = None
+	hdf5_cache_chunk_size: Optional[int] = None
+	hdf5_cache_max_chunks: Optional[int] = None
 	# Shared MoE options (can be overridden per-stage configs) (defaulted at end)
 	use_moe_ffn: bool = False
 	moe_num_experts: int = 4

@@ -8,25 +8,76 @@ if PROJECT_ROOT not in sys.path:
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.optim as optim
 from models.video_tokenizer import VideoTokenizer
 from datasets.data_utils import visualize_reconstruction, load_data_and_data_loaders
 from utils.scheduler_utils import create_cosine_scheduler
-from tqdm import tqdm
+from rich.progress import track
 import json
 import wandb
 import torch.nn.functional as F
-from utils.utils import readable_timestamp, save_training_state, prepare_stage_dirs, prepare_pipeline_run_root
+from typing import Optional
+from utils.utils import (
+    readable_timestamp,
+    save_training_state,
+    prepare_stage_dirs,
+    prepare_pipeline_run_root,
+    resolve_checkpoint_path,
+    infer_run_root_from_checkpoint,
+    load_training_state,
+    apply_training_state,
+)
 from utils.config import VideoTokenizerConfig, load_stage_config_merged
-from utils.utils import save_training_state, load_videotokenizer_from_checkpoint
 from utils.wandb_utils import init_wandb, log_training_metrics, log_system_metrics, log_learning_rate, finish_wandb
 from dataclasses import asdict
 from utils.distributed import init_distributed_from_env, wrap_ddp_if_needed, unwrap_model, get_dataloader_distributed_kwargs, print_param_count_if_main, cleanup_distributed
 
 
+def _get_env_flag(name: str, default: str = "0") -> bool:
+    return str(os.environ.get(name, default)).lower() not in ("0", "false", "no", "off", "")
+
+
+def _batch_stats(x: torch.Tensor) -> dict:
+    x_det = x.detach()
+    return {
+        'x/min': float(x_det.min().item()),
+        'x/max': float(x_det.max().item()),
+        'x/mean': float(x_det.mean().item()),
+        'x/std': float(x_det.std(unbiased=False).item()),
+        'x/isfinite': float(torch.isfinite(x_det).all().item()),
+    }
+
+
+def _model_param_finiteness(model: nn.Module) -> dict:
+    nonfinite_params = 0
+    total_params = 0
+    max_abs = 0.0
+    with torch.no_grad():
+        for p in model.parameters():
+            if p is None:
+                continue
+            total_params += 1
+            pdata = p.detach()
+            if not torch.isfinite(pdata).all():
+                nonfinite_params += 1
+            max_abs = max(max_abs, float(pdata.abs().max().item()))
+    return {
+        'params/nonfinite_count': float(nonfinite_params),
+        'params/total_tensors': float(total_params),
+        'params/max_abs': float(max_abs),
+    }
+
+
 def main():
     # vidtokenizer config merged with training_config.yaml (training takes priority), plus CLI overrides
     args: VideoTokenizerConfig = load_stage_config_merged(VideoTokenizerConfig, default_config_path=os.path.join(os.getcwd(), 'configs', 'video_tokenizer.yaml'))
+
+    resolved_ckpt_path = None
+    ckpt = None
+    if getattr(args, 'checkpoint', None):
+        resolved_ckpt_path = resolve_checkpoint_path(args.checkpoint, 'video_tokenizer', base_dir=os.getcwd())
+        ckpt = load_training_state(resolved_ckpt_path)
 
     # DDP setup
     ddp = init_distributed_from_env()
@@ -36,7 +87,8 @@ def main():
     timestamp = readable_timestamp()
     run_root = os.environ.get('NG_RUN_ROOT_DIR')
     if not run_root:
-        run_root, _ = prepare_pipeline_run_root(base_cwd=os.getcwd())
+        inferred = infer_run_root_from_checkpoint(resolved_ckpt_path) if resolved_ckpt_path else None
+        run_root = inferred or prepare_pipeline_run_root(base_cwd=os.getcwd())[0]
     is_main = ddp['is_main']
     if is_main:
         print(f"Video Tokenizer Training")
@@ -49,6 +101,12 @@ def main():
         data_overrides['fps'] = args.fps
     if hasattr(args, 'preload_ratio') and args.preload_ratio is not None:
         data_overrides['preload_ratio'] = args.preload_ratio
+    if hasattr(args, 'lazy_hdf5'):
+        data_overrides['lazy_hdf5'] = bool(args.lazy_hdf5)
+    if hasattr(args, 'hdf5_cache_chunk_size'):
+        data_overrides['hdf5_cache_chunk_size'] = int(args.hdf5_cache_chunk_size)
+    if hasattr(args, 'hdf5_cache_max_chunks'):
+        data_overrides['hdf5_cache_max_chunks'] = int(args.hdf5_cache_max_chunks)
     training_data, validation_data, training_loader, validation_loader, x_train_var = load_data_and_data_loaders(
         dataset=args.dataset, 
         batch_size=args.batch_size, 
@@ -73,8 +131,9 @@ def main():
         moe_aux_loss_weight=getattr(args, 'moe_aux_loss_weight', 0.01),
         moe_normalize_topk=getattr(args, 'moe_normalize_topk', True),
     ).to(device)
-    if args.checkpoint:
-        model, _ = load_videotokenizer_from_checkpoint(args.checkpoint, device, model)
+    if ckpt is not None:
+        # Load weights before optional compile/DDP wrapping.
+        apply_training_state(ckpt, model, strict_model=True, load_optimizer=False, load_scheduler=False, load_scaler=False, load_rng=False)
 
     # optional DDP, compile, param count, tf32
     print_param_count_if_main(model, "VideoTokenizer", is_main)
@@ -105,6 +164,22 @@ def main():
     scheduler = create_cosine_scheduler(optimizer, args.n_updates)
     scaler = torch.amp.GradScaler('cuda', enabled=bool(args.amp))
 
+    start_step = -1
+    if ckpt is not None:
+        # Restore optimizer/scheduler/scaler and step counter.
+        start_step = apply_training_state(
+            ckpt,
+            unwrap_model(model),
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            strict_model=False,
+            load_model=False,
+            load_rng=False,
+        )
+        if is_main and start_step >= 0:
+            print(f"Resuming from checkpoint {resolved_ckpt_path} at step {start_step}")
+
     results = {
         'n_updates': 0,
         'loss_vals': [],
@@ -120,9 +195,19 @@ def main():
 
     unwrap_model(model).train()
 
+    # Optional spike forensics (off by default)
+    spike_factor = float(os.environ.get('TW_SPIKE_FACTOR', '0') or 0)
+    spike_min_step = int(os.environ.get('TW_SPIKE_MIN_STEP', '500') or 500)
+    save_on_spike = _get_env_flag('TW_SAVE_SPIKE_CKPT', default='1')
+    abort_on_spike = _get_env_flag('TW_ABORT_ON_SPIKE', default='0')
+    check_params_on_spike = _get_env_flag('TW_CHECK_PARAMS_ON_SPIKE', default='1')
+    loss_ema: Optional[float] = None
+    ema_beta = float(os.environ.get('TW_LOSS_EMA_BETA', '0.98') or 0.98)
+
     train_iter = iter(training_loader)
     epoch = 0
-    for i in tqdm(range(args.n_updates), disable=not is_main):
+    start_i = max(int(start_step) + 1, 0) if start_step is not None else 0
+    for i in track(range(start_i, args.n_updates), description="Training", disable=not is_main):
         try:
             (x, _) = next(train_iter)
         except StopIteration:
@@ -140,12 +225,62 @@ def main():
         with torch.amp.autocast('cuda', enabled=bool(args.amp), dtype=torch.bfloat16 if args.amp else None):
             loss, x_hat = unwrap_model(model)(x)
 
+        loss_item = float(loss.detach().float().item())
+        if loss_ema is None:
+            loss_ema = loss_item
+        else:
+            loss_ema = ema_beta * loss_ema + (1.0 - ema_beta) * loss_item
+
+        # Early catch for non-finite loss
+        if not np.isfinite(loss_item):
+            if is_main:
+                print(f"Non-finite loss at step {i}: {loss_item}")
+                if args.use_wandb:
+                    wandb.log({'train/nonfinite_loss': 1.0, 'train/loss': loss_item}, step=i)
+                if save_on_spike:
+                    try:
+                        save_training_state(unwrap_model(model), optimizer, scheduler, args.__dict__, checkpoints_dir, prefix='video_tokenizer_nonfinite', step=i, scaler=scaler)
+                    except Exception:
+                        pass
+            raise FloatingPointError(f"Non-finite loss at step {i}: {loss_item}")
+
         # backward with amp scaler
         scaler.scale(loss).backward()
 
         # clip grads, optimizerstep, update scheduler and grad scaler
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(unwrap_model(model).parameters(), max_norm=1.0)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(unwrap_model(model).parameters(), max_norm=1.0).item())
+
+        # Optional spike detection (requires TW_SPIKE_FACTOR > 0)
+        if is_main and spike_factor and i >= spike_min_step and loss_ema is not None and loss_item > spike_factor * max(1e-12, loss_ema):
+            spike_metrics = {
+                'train/spike_detected': 1.0,
+                'train/spike_loss': loss_item,
+                'train/loss_ema': float(loss_ema),
+                'train/grad_norm_preclip': float(grad_norm),
+                'train/scaler_scale': float(scaler.get_scale()) if args.amp else 1.0,
+                'train/epoch': float(epoch),
+            }
+            try:
+                spike_metrics.update(_batch_stats(x))
+            except Exception:
+                pass
+            if check_params_on_spike:
+                try:
+                    spike_metrics.update(_model_param_finiteness(unwrap_model(model)))
+                except Exception:
+                    pass
+
+            print(f"Loss spike at step {i}: loss={loss_item} ema={loss_ema} grad_norm={grad_norm}")
+            if args.use_wandb:
+                wandb.log({f"train/{k}": v for k, v in spike_metrics.items()}, step=i)
+            if save_on_spike:
+                try:
+                    save_training_state(unwrap_model(model), optimizer, scheduler, args.__dict__, checkpoints_dir, prefix='video_tokenizer_spike', step=i, scaler=scaler)
+                except Exception:
+                    pass
+            if abort_on_spike:
+                raise RuntimeError(f"Aborting on spike at step {i}: loss={loss_item} ema={loss_ema}")
         scaler.step(optimizer)
         scaler.update()
         scheduler.step()
@@ -158,6 +293,9 @@ def main():
             metrics = {
                 'loss': loss.item(),
                 'learning_rate': scheduler.get_last_lr()[0],
+                'grad_norm_preclip': float(grad_norm),
+                'scaler_scale': float(scaler.get_scale()) if args.amp else 1.0,
+                'epoch': float(epoch),
             }
             if getattr(args, 'use_moe_ffn', False):
                 try:
@@ -217,7 +355,7 @@ def main():
                             pass
 
             hyperparameters = args.__dict__
-            save_training_state(unwrap_model(model), optimizer, scheduler, hyperparameters, checkpoints_dir, prefix='video_tokenizer', step=i)
+            save_training_state(unwrap_model(model), optimizer, scheduler, hyperparameters, checkpoints_dir, prefix='video_tokenizer', step=i, scaler=scaler)
             x_hat_vis = x_hat.detach().cpu()
             x_vis = x.detach().cpu()
             save_path = os.path.join(visualizations_dir, f'video_tokenizer_recon_step_{i}.png')

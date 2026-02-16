@@ -230,6 +230,76 @@ Available are:
 3. **Zelda Ocarina of Time** (`zelda_frames.h5`), one of the originl 2D Zelda games
 4. **Pole Position** (`pole_position_frames.h5`), a pixel racing game
 5. **Sonic** (`sonic_frames.h5`), the original game
+6. **RetroAct (stable-retro)** (`retro_act_frames.h5`), generated locally from imported ROMs
+
+#### RetroAct dataset generation (stable-retro)
+
+TinyWorlds can train on a locally generated RetroAct-style dataset backed by a single HDF5 file: `data/retro_act_frames.h5`.
+
+Prereqs:
+- You must have `stable-retro` installed and you must import **legally obtained** ROMs.
+- Import ROMs once:
+
+```bash
+python -m retro.import /path/to/roms
+```
+
+Generate an HDF5 file of frames:
+
+```bash
+python scripts/generate_retro_h5.py \
+   --games all \
+   --out_h5 data/retro_act_frames.h5 \
+   --frames_per_game 50000 \
+   --height 64 --width 64 \
+   --fps 15
+```
+
+You can also select specific titles:
+
+```bash
+python scripts/generate_retro_h5.py \
+   --games "SonicTheHedgehog-Genesis,SuperMarioBros-Nes" \
+   --out_h5 data/retro_act_frames.h5
+```
+
+Programmatic usage (no CLI):
+
+```python
+from datasets.retro_generation import RetroGenConfig, generate_retro_h5
+
+cfg = RetroGenConfig(
+      games=["SonicTheHedgehog-Genesis"],
+      out_h5="data/retro_act_frames.h5",
+      image_size=(64, 64),
+      fps=15,
+      frames_per_game=50_000,
+      seed=0,
+      skip_start_frames=0,
+)
+report = generate_retro_h5(cfg)
+print(report)
+```
+
+Train on it by setting `dataset: RETRO_ACT` in `configs/training.yaml` or by overriding at launch:
+
+```bash
+python scripts/full_train.py --config configs/training.yaml -- --dataset=RETRO_ACT
+```
+
+#### HDF5 streaming + per-worker chunk cache
+
+For large datasets, TinyWorlds supports streaming batches directly from the `.h5` on disk and optionally caching contiguous frame chunks per dataloader worker.
+
+The main knobs (see `configs/training.yaml`) are:
+- `lazy_hdf5` (bool): if true, do not load the full HDF5 into RAM; stream from disk instead.
+- `hdf5_cache_chunk_size` (int): number of frames per cached chunk (0 disables caching).
+- `hdf5_cache_max_chunks` (int): max cached chunks to keep per worker (0 disables caching).
+- `preload_ratio` (float): how much of the dataset slice to expose (useful for quick dev runs).
+
+Notes:
+- The chunk cache is **per dataloader worker**; increasing `num_workers` increases aggregate cache memory.
+- There is an env var fallback `TW_LAZY_H5=1`, but YAML/CLI config is preferred.
 
 To create a new dataset, create a new dataclass in [datasets.py](datasets/datasets.py) and specify mp4 path. PR or dm me to upload your dataset to the HF repo so others can use it :)
 

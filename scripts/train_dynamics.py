@@ -12,16 +12,13 @@ import torch.optim as optim
 import argparse
 import time
 import json
-from tqdm import tqdm
+from rich.progress import track
 from einops import rearrange
 import torch.nn.functional as F
 from models.video_tokenizer import VideoTokenizer
 from models.latent_actions import LatentActionModel
 from models.dynamics import DynamicsModel
 from datasets.data_utils import visualize_reconstruction, load_data_and_data_loaders
-from tqdm import tqdm
-import json
-from einops import rearrange
 from utils.wandb_utils import (
     init_wandb, log_training_metrics, log_learning_rate, log_system_metrics, finish_wandb, log_action_distribution
 )
@@ -34,26 +31,52 @@ from utils.utils import (
     load_dynamics_from_checkpoint,
     prepare_pipeline_run_root,
     prepare_stage_dirs,
+    resolve_checkpoint_path,
+    infer_run_root_from_checkpoint,
+    load_training_state,
+    apply_training_state,
 )
 from utils.config import DynamicsConfig, load_stage_config_merged
 import wandb
 from dataclasses import asdict
 from utils.distributed import init_distributed_from_env, wrap_ddp_if_needed, unwrap_model, get_dataloader_distributed_kwargs, print_param_count_if_main, cleanup_distributed
 
+
+def _get_env_flag(name: str, default: str = "0") -> bool:
+    return str(os.environ.get(name, default)).lower() not in ("0", "false", "no", "off", "")
+
+
+def _batch_stats(x: torch.Tensor) -> dict:
+    x_det = x.detach()
+    return {
+        'x/min': float(x_det.min().item()),
+        'x/max': float(x_det.max().item()),
+        'x/mean': float(x_det.mean().item()),
+        'x/std': float(x_det.std(unbiased=False).item()),
+        'x/isfinite': float(torch.isfinite(x_det).all().item()),
+    }
+
 def main():
     # dynamics config merged with training_config.yaml (training takes priority), plus CLI overrides
     args: DynamicsConfig = load_stage_config_merged(DynamicsConfig, default_config_path=os.path.join(os.getcwd(), 'configs', 'dynamics.yaml'))
+
+    resolved_ckpt_path = None
+    ckpt = None
+    if getattr(args, 'checkpoint', None):
+        resolved_ckpt_path = resolve_checkpoint_path(args.checkpoint, 'dynamics', base_dir=os.getcwd())
+        ckpt = load_training_state(resolved_ckpt_path)
     # DDP setup
     ddp = init_distributed_from_env()
     device = ddp['device']
 
     # run save dir if it doesn't exist (running not from full train)
     is_main = ddp['is_main']
+    run_root = os.environ.get('NG_RUN_ROOT_DIR')
+    if not run_root:
+        inferred = infer_run_root_from_checkpoint(resolved_ckpt_path) if resolved_ckpt_path else None
+        run_root = inferred or prepare_pipeline_run_root(base_cwd=os.getcwd())[0]
     if is_main:
         print(f"Dynamics Training")
-        run_root = os.environ.get('NG_RUN_ROOT_DIR')
-        if not run_root:
-            run_root, _ = prepare_pipeline_run_root(base_cwd=os.getcwd())
         stage_dir, checkpoints_dir, visualizations_dir = prepare_stage_dirs(run_root, 'dynamics')
         print(f"Results will be saved in {stage_dir}")
 
@@ -90,8 +113,8 @@ def main():
         moe_aux_loss_weight=getattr(args, 'moe_aux_loss_weight', 0.01),
         moe_normalize_topk=getattr(args, 'moe_normalize_topk', True),
     ).to(device)
-    if args.checkpoint:
-        dynamics_model, _ = load_dynamics_from_checkpoint(args.checkpoint, device, dynamics_model)
+    if ckpt is not None:
+        apply_training_state(ckpt, dynamics_model, strict_model=True, load_optimizer=False, load_scheduler=False, load_scaler=False, load_rng=False)
 
     # optional DDP, compile, param count, tf32
     print_param_count_if_main(dynamics_model, "DynamicsModel", is_main)
@@ -125,6 +148,21 @@ def main():
     scheduler = create_cosine_scheduler(optimizer, args.n_updates)
     scaler = torch.amp.GradScaler('cuda', enabled=bool(args.amp))
 
+    start_step = -1
+    if ckpt is not None:
+        start_step = apply_training_state(
+            ckpt,
+            unwrap_model(dynamics_model),
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            strict_model=False,
+            load_model=False,
+            load_rng=False,
+        )
+        if is_main and start_step >= 0:
+            print(f"Resuming from checkpoint {resolved_ckpt_path} at step {start_step}")
+
     results = {
         'n_updates': 0,
         'dynamics_losses': [],
@@ -139,12 +177,26 @@ def main():
 
     unwrap_model(dynamics_model).train()
 
+    # Optional spike forensics (off by default)
+    spike_factor = float(os.environ.get('TW_SPIKE_FACTOR', '0') or 0)
+    spike_min_step = int(os.environ.get('TW_SPIKE_MIN_STEP', '500') or 500)
+    save_on_spike = _get_env_flag('TW_SAVE_SPIKE_CKPT', default='1')
+    abort_on_spike = _get_env_flag('TW_ABORT_ON_SPIKE', default='0')
+    loss_ema = None
+    ema_beta = float(os.environ.get('TW_LOSS_EMA_BETA', '0.98') or 0.98)
+
     # dataloader
     data_overrides = {}
     if hasattr(args, 'fps') and args.fps is not None:
         data_overrides['fps'] = args.fps
     if hasattr(args, 'preload_ratio') and args.preload_ratio is not None:
         data_overrides['preload_ratio'] = args.preload_ratio
+    if hasattr(args, 'lazy_hdf5'):
+        data_overrides['lazy_hdf5'] = bool(args.lazy_hdf5)
+    if hasattr(args, 'hdf5_cache_chunk_size'):
+        data_overrides['hdf5_cache_chunk_size'] = int(args.hdf5_cache_chunk_size)
+    if hasattr(args, 'hdf5_cache_max_chunks'):
+        data_overrides['hdf5_cache_max_chunks'] = int(args.hdf5_cache_max_chunks)
     _, _, training_loader, _, _ = load_data_and_data_loaders(
         dataset=args.dataset, 
         batch_size=args.batch_size, 
@@ -155,7 +207,8 @@ def main():
     train_iter = iter(training_loader)
     epoch = 0
 
-    for i in tqdm(range(0, args.n_updates), disable=not is_main):
+    start_i = max(int(start_step) + 1, 0) if start_step is not None else 0
+    for i in track(range(start_i, args.n_updates), description="Training", disable=not is_main):
         try:
             x, _ = next(train_iter)
         except StopIteration:
@@ -183,6 +236,24 @@ def main():
                 video_latents, training=True, conditioning=quantized_actions, targets=video_tokens
             )
 
+        loss_item = float(loss.detach().float().item())
+        if loss_ema is None:
+            loss_ema = loss_item
+        else:
+            loss_ema = ema_beta * loss_ema + (1.0 - ema_beta) * loss_item
+
+        if not np.isfinite(loss_item):
+            if is_main:
+                print(f"Non-finite loss at step {i}: {loss_item}")
+                if args.use_wandb:
+                    wandb.log({'train/nonfinite_loss': 1.0, 'train/loss': loss_item}, step=i)
+                if save_on_spike:
+                    try:
+                        save_training_state(unwrap_model(dynamics_model), optimizer, scheduler, vars(args), checkpoints_dir, prefix='dynamics_nonfinite', step=i, scaler=scaler)
+                    except Exception:
+                        pass
+            raise FloatingPointError(f"Non-finite loss at step {i}: {loss_item}")
+
         results['n_updates'] = i
         results['dynamics_losses'].append(loss.detach().cpu())
         results['loss_vals'].append(loss.detach().cpu())
@@ -190,7 +261,31 @@ def main():
         # clip grads, optimizer step, update scheduler and grad scaler
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(unwrap_model(dynamics_model).parameters(), max_norm=1.0)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(unwrap_model(dynamics_model).parameters(), max_norm=1.0).item())
+
+        if is_main and spike_factor and i >= spike_min_step and loss_ema is not None and loss_item > spike_factor * max(1e-12, loss_ema):
+            spike_metrics = {
+                'train/spike_detected': 1.0,
+                'train/spike_loss': loss_item,
+                'train/loss_ema': float(loss_ema),
+                'train/grad_norm_preclip': float(grad_norm),
+                'train/scaler_scale': float(scaler.get_scale()) if args.amp else 1.0,
+                'train/epoch': float(epoch),
+            }
+            try:
+                spike_metrics.update(_batch_stats(x))
+            except Exception:
+                pass
+            print(f"Loss spike at step {i}: loss={loss_item} ema={loss_ema} grad_norm={grad_norm}")
+            if args.use_wandb:
+                wandb.log({f"train/{k}": v for k, v in spike_metrics.items()}, step=i)
+            if save_on_spike:
+                try:
+                    save_training_state(unwrap_model(dynamics_model), optimizer, scheduler, vars(args), checkpoints_dir, prefix='dynamics_spike', step=i, scaler=scaler)
+                except Exception:
+                    pass
+            if abort_on_spike:
+                raise RuntimeError(f"Aborting on spike at step {i}: loss={loss_item} ema={loss_ema}")
         scaler.step(optimizer)
         scaler.update()
         scheduler.step()
@@ -199,6 +294,9 @@ def main():
         if args.use_wandb and is_main:
             wandb.log({
                 'train/loss': loss.item(),
+                'train/grad_norm_preclip': float(grad_norm),
+                'train/scaler_scale': float(scaler.get_scale()) if args.amp else 1.0,
+                'train/epoch': float(epoch),
             }, step=i)
             log_system_metrics(i)
             log_learning_rate(optimizer, i)
@@ -231,7 +329,7 @@ def main():
             masked_frames = x * (1 - pixel_mask_expanded)
 
             hyperparameters = args.__dict__
-            save_training_state(unwrap_model(dynamics_model), optimizer, scheduler, hyperparameters, checkpoints_dir, prefix='dynamics', step=i)
+            save_training_state(unwrap_model(dynamics_model), optimizer, scheduler, hyperparameters, checkpoints_dir, prefix='dynamics', step=i, scaler=scaler)
             save_path = os.path.join(visualizations_dir, f'dynamics_prediction_step_{i}.png')
             visualize_reconstruction(masked_frames[:16].cpu(), predicted_frames[:16].cpu(), save_path)
 

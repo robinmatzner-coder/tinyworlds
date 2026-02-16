@@ -4,6 +4,9 @@ import subprocess
 import os
 import re
 from typing import Optional
+import random
+
+import numpy as np
 
 
 def readable_timestamp():
@@ -124,24 +127,203 @@ def run_command(cmd, description):
     except KeyboardInterrupt:
         return False
 
-def save_training_state(model, optimizer, scheduler, config, checkpoints_dir, prefix, step):
+def save_training_state(model, optimizer, scheduler, config, checkpoints_dir, prefix, step, scaler=None):
     """Save a checkpoint with model/optimizer/scheduler and the exact config.
     The filename includes the global step and a timestamp for uniqueness.
     """
     import torch
     ts = readable_timestamp()
+    # Best-effort RNG capture for reproducibility.
+    rng_state = {
+        'python_random_state': random.getstate(),
+        'numpy_random_state': np.random.get_state(),
+        'torch_rng_state': torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        try:
+            rng_state['torch_cuda_rng_state_all'] = torch.cuda.get_rng_state_all()
+        except Exception:
+            pass
     state = {
         'model': (model._orig_mod.state_dict() if hasattr(model, '_orig_mod') else model.state_dict()),
         'optimizer_state_dict': optimizer.state_dict() if optimizer is not None else None,
         'scheduler_state_dict': scheduler.state_dict() if scheduler is not None else None,
+        'scaler_state_dict': scaler.state_dict() if scaler is not None else None,
         'config': config,
         'step': int(step) if step is not None else None,
         'timestamp': ts,
+        'rng_state': rng_state,
     }
     os.makedirs(checkpoints_dir, exist_ok=True)
     ckpt_path = os.path.join(checkpoints_dir, f"{prefix}_step_{int(step) if step is not None else 0}_{ts}.pth")
     torch.save(state, ckpt_path)
     return ckpt_path
+
+
+def _extract_step_from_filename(path: str) -> int:
+    fname = os.path.basename(path)
+    m = re.search(r"_step_(\d+)", fname)
+    return int(m.group(1)) if m else -1
+
+
+def resolve_checkpoint_path(checkpoint: str, model_name: str, base_dir: Optional[str] = None) -> str:
+    """Resolve a user-provided checkpoint spec into a concrete file path.
+
+    Supported forms:
+    - existing file path
+    - directory path: chooses latest matching checkpoint beneath it
+    - 'latest'/'auto'/'last': chooses latest checkpoint in the repo for the given model
+    """
+    if checkpoint is None:
+        raise ValueError("checkpoint is None")
+
+    spec = str(checkpoint).strip()
+    if spec.lower() in ("latest", "auto", "last"):
+        return find_latest_checkpoint(base_dir or os.getcwd(), model_name)
+
+    if os.path.isfile(spec):
+        return spec
+
+    if os.path.isdir(spec):
+        # Look for checkpoints recursively, prefer ones matching model_name alias patterns.
+        alias_map = {
+            'video_tokenizer': ['video_tokenizer'],
+            'latent_actions': ['latent_actions', 'lam', 'actions', 'action_tokenizer'],
+            'dynamics': ['dynamics'],
+        }
+        aliases = alias_map.get(model_name, [model_name])
+        files = []
+        for a in aliases:
+            files.extend(glob.glob(os.path.join(spec, "**", f"*{a}_step_*.pth"), recursive=True))
+            files.extend(glob.glob(os.path.join(spec, "**", f"*{a}_step_*.pt"), recursive=True))
+        if not files:
+            files = glob.glob(os.path.join(spec, "**", "*.pth"), recursive=True) + glob.glob(os.path.join(spec, "**", "*.pt"), recursive=True)
+        if not files:
+            raise FileNotFoundError(f"No checkpoint files found under directory: {spec}")
+        files = [p for p in files if os.path.splitext(p)[1] in ('.pt', '.pth')]
+        files.sort(key=lambda p: (_extract_step_from_filename(p), os.path.getctime(p)))
+        return files[-1]
+
+    raise FileNotFoundError(f"Checkpoint path not found: {checkpoint}")
+
+
+def infer_run_root_from_checkpoint(ckpt_path: str) -> Optional[str]:
+    """Infer run root directory from a checkpoint path.
+
+    Expected layout: results/<run_name>/<stage>/checkpoints/<file>.pth
+    Returns the run root: results/<run_name> if detected.
+    """
+    if not ckpt_path:
+        return None
+    d = os.path.abspath(os.path.dirname(ckpt_path))
+    # climb up to checkpoints
+    while d and os.path.basename(d) != 'checkpoints':
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    if os.path.basename(d) != 'checkpoints':
+        return None
+    stage_dir = os.path.dirname(d)
+    run_root = os.path.dirname(stage_dir)
+    if os.path.basename(run_root) and os.path.basename(os.path.dirname(run_root)) == 'results':
+        return run_root
+    return run_root
+
+
+def load_training_state(checkpoint_path: str):
+    import torch
+    return torch.load(checkpoint_path, map_location='cpu')
+
+
+def _state_dict_target(model):
+    # torch.compile returns an OptimizedModule wrapper exposing _orig_mod.
+    return model._orig_mod if hasattr(model, '_orig_mod') else model
+
+
+def apply_training_state(
+    checkpoint: dict,
+    model,
+    optimizer=None,
+    scheduler=None,
+    scaler=None,
+    strict_model: bool = True,
+    load_model: bool = True,
+    load_optimizer: bool = True,
+    load_scheduler: bool = True,
+    load_scaler: bool = True,
+    load_rng: bool = False,
+) -> int:
+    """Apply a saved training state dict to model/optimizer/scheduler/scaler.
+
+    Returns the saved step (or -1 if missing).
+    """
+    import torch
+
+    if load_model:
+        model_state = checkpoint.get('model')
+        if model_state is not None:
+            _state_dict_target(model).load_state_dict(model_state, strict=strict_model)
+
+    if load_optimizer:
+        opt_state = checkpoint.get('optimizer_state_dict')
+        if optimizer is not None and opt_state is not None:
+            optimizer.load_state_dict(opt_state)
+            # Ensure optimizer state tensors are on the same device as params.
+            try:
+                param_device = None
+                for group in optimizer.param_groups:
+                    for p in group.get('params', []):
+                        if hasattr(p, 'device'):
+                            param_device = p.device
+                            break
+                    if param_device is not None:
+                        break
+                if param_device is not None:
+                    for state in optimizer.state.values():
+                        for k, v in list(state.items()):
+                            if torch.is_tensor(v):
+                                state[k] = v.to(param_device, non_blocking=True)
+            except Exception:
+                pass
+
+    if load_scheduler:
+        sch_state = checkpoint.get('scheduler_state_dict')
+        if scheduler is not None and sch_state is not None:
+            scheduler.load_state_dict(sch_state)
+
+    if load_scaler:
+        scaler_state = checkpoint.get('scaler_state_dict')
+        if scaler is not None and scaler_state is not None:
+            try:
+                scaler.load_state_dict(scaler_state)
+            except Exception:
+                pass
+
+    # Best-effort RNG restore (optional; safe to ignore)
+    if load_rng:
+        rng_state = checkpoint.get('rng_state')
+        if rng_state is not None:
+            try:
+                random.setstate(rng_state.get('python_random_state'))
+            except Exception:
+                pass
+            try:
+                np.random.set_state(rng_state.get('numpy_random_state'))
+            except Exception:
+                pass
+            try:
+                torch.set_rng_state(rng_state.get('torch_rng_state'))
+            except Exception:
+                pass
+            if torch.cuda.is_available() and 'torch_cuda_rng_state_all' in rng_state:
+                try:
+                    torch.cuda.set_rng_state_all(rng_state['torch_cuda_rng_state_all'])
+                except Exception:
+                    pass
+
+    step = checkpoint.get('step')
+    return int(step) if step is not None else -1
 
 
 def load_videotokenizer_from_checkpoint(checkpoint_path, device, model = None):

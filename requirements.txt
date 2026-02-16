@@ -4,9 +4,17 @@ torch>=1.9.0
 torchvision>=0.10.0
 numpy>=1.21.0
 matplotlib>=3.3.0
-tqdm>=4.62.0
 einops>=0.3.0
 h5py>=3.1.0
 opencv-python>=4.5.0 
 omegaconf
 huggingface_hub>=0.23.0
+
+# Optional: Retro dataset generation (requires legally obtained ROMs)
+stable-retro>=0.9.5
+
+# CLI progress UI
+rich>=13.7.0
+
+# Dev/test
+pytest>=8.0.0

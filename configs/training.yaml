@@ -3,8 +3,15 @@ use_wandb: true
 wandb_project: tinyworlds
 
 # dataset
-dataset: PONG
+dataset: RETRO_ACT
 preload_ratio: 1.0
+
+# HDF5 performance (optional)
+# Set lazy_hdf5=true to stream batches directly from large .h5 files.
+# Enable a per-worker chunk cache for higher throughput on random access.
+lazy_hdf5: true
+hdf5_cache_chunk_size: 1000   # e.g. 8192
+hdf5_cache_max_chunks: 2   # per worker
 
 # shared model params
 patch_size: 4
@@ -15,9 +22,9 @@ num_bins: 4 # for video tokenizer
 n_actions: 4
 
 # Shared MoE defaults (can be overridden per-stage)
-use_moe_ffn: false
-moe_num_experts: 8
-moe_top_k: 3
+use_moe_ffn: true
+moe_num_experts: 4
+moe_top_k: 1
 moe_aux_loss_weight: 0.01
 moe_normalize_topk: true
 
@@ -27,7 +34,7 @@ tf32: true
 compile: true
 
 # distributed launch (torchrun)
-distributed: false
+distributed: true
 nproc_per_node: 3 # how many GPUs per node
 standalone: true # if we're using one node, this eliminates extraneous processes
 
